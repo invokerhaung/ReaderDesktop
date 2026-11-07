@@ -219,10 +219,10 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
 
-  importSourceJson: (json: unknown) =>
+  importSourceText: (text: string) =>
     request<{ imported: number }>('/api/sources/import', {
       method: 'POST',
-      body: JSON.stringify(json),
+      body: JSON.stringify({ text }),
     }),
 
   deleteSource: (key: string) =>

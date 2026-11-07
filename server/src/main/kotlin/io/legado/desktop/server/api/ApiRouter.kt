@@ -3,6 +3,8 @@ package io.legado.desktop.server.api
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.Strictness
+import com.google.gson.stream.JsonReader
 import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
@@ -32,6 +34,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.io.StringReader
 
 data class ApiPayload(val status: Int, val json: String)
 
@@ -177,16 +180,21 @@ class ApiRouter(private val context: ServerContext) {
     }
 
     private fun importSources(body: String): ApiPayload {
-        val element = JsonParser.parseString(body)
+        val element = parseSourceJson(body, "请求内容")
         val sources = ArrayList<BookSource>()
         val errors = ArrayList<String>()
         val obj = element.takeIf { it.isJsonObject }?.asJsonObject
-        if (obj != null && !obj.has("bookSourceUrl") && obj.has("url")) {
-            val remote = obj.get("url").asString
-            val text = fetchRemoteSourceText(remote)
-            collectSources(JsonParser.parseString(text), sources, errors)
-        } else {
-            collectSources(element, sources, errors)
+        when {
+            obj != null && !obj.has("bookSourceUrl") && obj.has("url") -> {
+                val remote = obj.get("url").asString
+                val text = fetchRemoteSourceText(remote)
+                collectSources(parseSourceJson(text, "导入链接"), sources, errors)
+            }
+            obj != null && !obj.has("bookSourceUrl") && obj.has("text") -> {
+                val text = obj.get("text").asString
+                collectSources(parseSourceJson(text, "导入文件"), sources, errors)
+            }
+            else -> collectSources(element, sources, errors)
         }
         if (sources.isEmpty()) {
             val reason = errors.firstOrNull()
@@ -194,6 +202,113 @@ class ApiRouter(private val context: ServerContext) {
         }
         sources.forEach { context.sourceRepo.upsert(it) }
         return ok(mapOf("imported" to sources.size))
+    }
+
+    /**
+     * Legado 书源常带 BOM、注释、尾逗号或 JSONP 包装；Android 端 Gson 默认宽松解析，
+     * 这里显式使用 LENIENT，并对尾逗号/注释做一次容错清理。
+     */
+    private fun parseSourceJson(raw: String, label: String): JsonElement {
+        var text = raw.removePrefix("\uFEFF").trim()
+        if (text.isEmpty()) throw IllegalArgumentException("$label 为空")
+        if (text.startsWith("<")) {
+            throw IllegalArgumentException(
+                "$label 是网页而不是书源 JSON，请确认链接地址；也可以浏览器打开后另存为文件再导入"
+            )
+        }
+        val jsonp = Regex("^[A-Za-z_$][\\w$.]*\\s*\\(([\\s\\S]*)\\)\\s*;?\\s*$").find(text)
+        if (jsonp != null) text = jsonp.groupValues[1].trim()
+        val span = extractJsonSpan(text)
+        val candidates = listOf(text, sanitizeJson(text), span, sanitizeJson(span))
+            .filter { it.isNotBlank() }
+            .distinct()
+        var detail = "格式错误"
+        for (candidate in candidates) {
+            try {
+                return parseLenientJson(candidate)
+            } catch (e: Exception) {
+                detail = e.message?.substringBefore("See https")?.trim().orEmpty()
+                if (detail.isEmpty()) detail = "格式错误"
+            }
+        }
+        // 兼容一行一个对象的 JSONL 书源列表
+        val lineElements = text.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { line -> runCatching { parseLenientJson(sanitizeJson(line)) }.getOrNull() }
+        if (lineElements.size > 1 && lineElements.all { it != null }) {
+            return com.google.gson.JsonArray().apply { lineElements.forEach { add(it) } }
+        }
+        throw IllegalArgumentException("$label 不是有效的书源 JSON：$detail")
+    }
+
+    private fun parseLenientJson(text: String): JsonElement {
+        val reader = JsonReader(StringReader(text))
+        reader.setStrictness(Strictness.LENIENT)
+        return JsonParser.parseReader(reader)
+    }
+
+    /** 去掉 JSONP/赋值语句前后噪声，截取第一个 { 或 [ 到最后一个 } 或 ]。 */
+    private fun extractJsonSpan(text: String): String {
+        val start = text.indexOfFirst { it == '{' || it == '[' }
+        val end = text.indexOfLast { it == '}' || it == ']' }
+        return if (start >= 0 && end > start) text.substring(start, end + 1) else text
+    }
+
+    /** 删除字符串外的注释和尾逗号（Gson LENIENT 不接受尾逗号）。 */
+    private fun sanitizeJson(text: String): String {
+        val out = StringBuilder(text.length)
+        var inString = false
+        var quote = '"'
+        var escaped = false
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            if (inString) {
+                out.append(char)
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == quote -> inString = false
+                }
+                index++
+                continue
+            }
+            when {
+                char == '"' || char == '\'' -> {
+                    inString = true
+                    quote = char
+                    out.append(char)
+                    index++
+                }
+                char == '/' && index + 1 < text.length && text[index + 1] == '/' -> {
+                    index += 2
+                    while (index < text.length && text[index] != '\n') index++
+                }
+                char == '/' && index + 1 < text.length && text[index + 1] == '*' -> {
+                    index += 2
+                    while (index + 1 < text.length && !(text[index] == '*' && text[index + 1] == '/')) {
+                        index++
+                    }
+                    index = minOf(text.length, index + 2)
+                }
+                char == ',' -> {
+                    var next = index + 1
+                    while (next < text.length && text[next].isWhitespace()) next++
+                    if (next < text.length && (text[next] == '}' || text[next] == ']')) {
+                        index++
+                    } else {
+                        out.append(char)
+                        index++
+                    }
+                }
+                else -> {
+                    out.append(char)
+                    index++
+                }
+            }
+        }
+        return out.toString()
     }
 
     /**
@@ -235,8 +350,11 @@ class ApiRouter(private val context: ServerContext) {
         error("导入链接返回的不是书源 JSON（可能被 Cloudflare 拦截），可用浏览器打开后另存为文件导入")
     }
 
-    private fun looksLikeSourceJson(text: String): Boolean =
-        text.contains("\"bookSourceUrl\"") || text.contains("\"bookSourceName\"")
+    private fun looksLikeSourceJson(text: String): Boolean {
+        val value = text.removePrefix("\uFEFF").trimStart()
+        if (value.isEmpty() || value.startsWith("<")) return false
+        return value.contains("\"bookSourceUrl\"") || value.contains("\"bookSourceName\"")
+    }
 
     private fun collectSources(
         element: JsonElement,

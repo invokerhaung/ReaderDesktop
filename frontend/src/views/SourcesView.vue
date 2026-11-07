@@ -101,8 +101,8 @@ async function importFile(event: Event) {
   message.value = ''
   try {
     const text = await file.text()
-    const json = JSON.parse(text)
-    const result = await api.importSourceJson(json)
+    // 交给服务端宽松解析，兼容 BOM、注释、单引号和尾逗号
+    const result = await api.importSourceText(text)
     message.value = `已导入 ${result.imported} 个书源`
     await load()
   } catch (e) {
