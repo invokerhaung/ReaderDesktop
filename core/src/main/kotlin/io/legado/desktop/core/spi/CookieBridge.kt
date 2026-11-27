@@ -52,6 +52,20 @@ interface CookieBridge {
     fun setWindowTheme(dark: Boolean) {}
 
     /**
+     * 对应书源 JS 的 java.startBrowser：打开可见 WebView（视频/验证页面）。
+     * 立即返回，不等待窗口关闭；桥不可用时返回 false。
+     */
+    fun openBrowser(
+        url: String,
+        title: String? = null,
+        userAgent: String? = null,
+        timeoutMs: Long = 5_000,
+    ): Boolean = false
+
+    /** 在应用内显示一条短提示（对应 java.toast）。 */
+    fun showToast(message: String) {}
+
+    /**
      * 调用桌面壳的窗口能力（浮窗开关、置顶、拖动、缩放、全局热键等）。
      * @param action 例如 open / toggle / hide / top / hotkey / drag / resize / state
      * @return 桌面壳返回的 JSON 文本；桥不可用时返回 null。

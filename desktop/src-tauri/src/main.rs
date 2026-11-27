@@ -132,7 +132,23 @@ fn float_runtime(app: &tauri::AppHandle) -> Option<Arc<FloatRuntime>> {
         .map(|state| state.inner().clone())
 }
 
+/** 允许 WebView2 自动播放视频；已有调试参数时追加而不是覆盖。 */
+fn ensure_autoplay_arg() {
+    const AUTOPLAY: &str = "--autoplay-policy=no-user-gesture-required";
+    let current = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    if current.contains("autoplay-policy") {
+        return;
+    }
+    let value = if current.trim().is_empty() {
+        AUTOPLAY.to_string()
+    } else {
+        format!("{} {}", current.trim(), AUTOPLAY)
+    };
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", value);
+}
+
 fn main() {
+    ensure_autoplay_arg();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     // 调试壳允许与正式安装版并行运行，方便不改安装包直接验证改动
@@ -1378,6 +1394,28 @@ fn handle_bridge_request(app: tauri::AppHandle, token: String, mut request: tiny
         respond_bridge(request, 401, BridgeResponse::error("unauthorized"));
         return;
     }
+    if path.starts_with("/toast") {
+        let mut body = String::new();
+        if Read::read_to_string(request.as_reader(), &mut body).is_ok() {
+            let message = serde_json::from_str::<ToastRequest>(&body)
+                .map(|value| value.message)
+                .unwrap_or_default();
+            if !message.trim().is_empty() {
+                let payload = serde_json::json!({ "message": message }).to_string();
+                let script = format!(
+                    "window.dispatchEvent(new CustomEvent('legado-toast', {{ detail: {} }}));",
+                    payload
+                );
+                for label in ["main", "float"] {
+                    if let Some(window) = app.get_webview_window(label) {
+                        let _ = window.eval(&script);
+                    }
+                }
+            }
+        }
+        respond_json(request, "{\"ok\":true}".to_string());
+        return;
+    }
     let mut body = String::new();
     if Read::read_to_string(request.as_reader(), &mut body).is_err() {
         respond_bridge(request, 400, BridgeResponse::error("无法读取请求体"));
@@ -1390,6 +1428,19 @@ fn handle_bridge_request(app: tauri::AppHandle, token: String, mut request: tiny
             return;
         }
     };
+    if req.mode == "browser" {
+        let response = match open_browser_window(&app, &req) {
+            Ok(()) => BridgeResponse {
+                cookies: vec![],
+                value: None,
+                final_url: Some(req.url.clone()),
+                error: None,
+            },
+            Err(err) => BridgeResponse::error(err),
+        };
+        respond_bridge(request, 200, response);
+        return;
+    }
     let timeout = Duration::from_millis(req.timeout_ms.clamp(5_000, 600_000));
     let response = match run_webview_task(&app, &req, timeout) {
         Ok(outcome) => BridgeResponse {
@@ -1411,6 +1462,11 @@ fn handle_bridge_request(app: tauri::AppHandle, token: String, mut request: tiny
 #[derive(Deserialize)]
 struct WindowThemeRequest {
     theme: String,
+}
+
+#[derive(Deserialize)]
+struct ToastRequest {
+    message: String,
 }
 
 /** 让 Windows 原生标题栏跟随应用主题（浅色/深色）。 */
@@ -1720,6 +1776,63 @@ const OVERRIDE_HOOKS: &str = r#"
     } catch (e) {}
   }, 400);
 "#;
+
+fn open_browser_window(
+    app: &tauri::AppHandle,
+    req: &CookieBridgeRequest,
+) -> Result<(), String> {
+    let parsed: url::Url = req.url.parse().map_err(|e| format!("无效 URL：{e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("startBrowser 仅支持 http/https 地址".into());
+    }
+    let title = req
+        .title
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "视频".into());
+    let label = "source-browser";
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.set_title(&title);
+        if window.navigate(parsed.clone()).is_ok() {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            return Ok(());
+        }
+        let _ = window.destroy();
+    }
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let app_build = app.clone();
+    let label_build = label.to_string();
+    let user_agent = req.user_agent.clone();
+    app.run_on_main_thread(move || {
+        let mut builder = WebviewWindowBuilder::new(
+            &app_build,
+            label_build,
+            WebviewUrl::External(parsed),
+        )
+        .title(title)
+        .inner_size(1024.0, 720.0)
+        .min_inner_size(640.0, 420.0)
+        .center()
+        .visible(true)
+        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
+        if let Some(ua) = user_agent {
+            let ua = ua.trim();
+            if !ua.is_empty() {
+                builder = builder.user_agent(ua);
+            }
+        }
+        let result = builder
+            .build()
+            .map(|_| ())
+            .map_err(|e| format!("打开视频窗口失败：{e}"));
+        let _ = tx.send(result);
+    })
+    .map_err(|e| format!("无法调度窗口创建：{e}"))?;
+    rx.recv_timeout(Duration::from_secs(8))
+        .map_err(|_| "打开视频窗口超时".to_string())?
+}
 
 fn run_webview_task(
     app: &tauri::AppHandle,

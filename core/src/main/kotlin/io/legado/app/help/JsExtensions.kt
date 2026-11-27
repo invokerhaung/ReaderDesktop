@@ -65,6 +65,33 @@ interface JsExtensions : JsEncodeUtils {
         html, url, js, delayTime, "override", overrideRegex = overrideUrlRegex,
     )
 
+    /**
+     * 对应上游 java.startBrowser：打开一个可见 WebView（视频页/验证页）。
+     * 立即返回，不等待窗口关闭；非桌面客户端或非 http(s) 地址时只记日志。
+     */
+    fun startBrowser(url: String, title: String? = null) {
+        val value = url.trim()
+        if (value.isEmpty() || value.length > 64 * 1024) {
+            log("startBrowser 忽略无效地址")
+            return
+        }
+        if (!value.startsWith("http://", true) && !value.startsWith("https://", true)) {
+            log("startBrowser 仅支持 http/https：$value")
+            return
+        }
+        val bridge = CookieBridgeHolder.bridge?.takeIf { it.isAvailable() }
+        if (bridge == null) {
+            log("startBrowser 需要桌面客户端：$value")
+            return
+        }
+        val userAgent = getSource()?.getHeaderMap(true)?.get("User-Agent")
+        runCatching {
+            bridge.openBrowser(value, title?.trim()?.ifEmpty { null } ?: "视频", userAgent)
+        }.onFailure {
+            log("startBrowser 失败：${it.message ?: it.javaClass.simpleName}")
+        }
+    }
+
     private fun runWebviewTask(
         html: String?,
         url: String?,
@@ -142,9 +169,14 @@ interface JsExtensions : JsEncodeUtils {
         return msg
     }
 
-    fun toast(msg: Any?) = log(msg)
+    fun toast(msg: Any?) {
+        log(msg)
+        val text = msg?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        runCatching { CookieBridgeHolder.bridge?.showToast(text) }
+    }
 
-    fun longToast(msg: Any?) = log(msg)
+    fun longToast(msg: Any?) = toast(msg)
 
     private fun parseHeader(header: String?): Map<String, String>? {
         if (header.isNullOrBlank()) return null

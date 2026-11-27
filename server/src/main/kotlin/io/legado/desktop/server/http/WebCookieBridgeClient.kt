@@ -138,6 +138,52 @@ class WebCookieBridgeClient : CookieBridge {
         }
     }
 
+    override fun openBrowser(
+        url: String,
+        title: String?,
+        userAgent: String?,
+        timeoutMs: Long,
+    ): Boolean {
+        if (!isAvailable()) return false
+        val body = postTask(
+            url = url,
+            mode = "browser",
+            timeoutMs = timeoutMs,
+            title = title,
+            userAgent = userAgent,
+            javaScript = null,
+            sourceRegex = null,
+            overrideRegex = null,
+            delayMs = 0,
+            reportFallbackMs = null,
+            reuseWindow = true,
+            visibleWindow = true,
+        )
+        return body.get("error")?.takeIf { !it.isJsonNull } == null
+    }
+
+    override fun showToast(message: String) {
+        if (!isAvailable()) return
+        val port = bridgePort ?: return
+        val token = bridgeToken ?: return
+        runCatching {
+            val payload = "{\"message\":${jsonString(message)}}"
+            val connection = URI.create("http://127.0.0.1:$port/toast").toURL()
+                .openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 3_000
+            connection.readTimeout = 3_000
+            connection.setRequestProperty("X-Bridge-Token", token)
+            connection.setRequestProperty("Content-Type", "application/json")
+            val bytes = payload.toByteArray(Charsets.UTF_8)
+            connection.setFixedLengthStreamingMode(bytes.size)
+            connection.outputStream.use { it.write(bytes) }
+            connection.responseCode
+            connection.disconnect()
+        }
+    }
+
     override fun setWindowTheme(dark: Boolean) {
         if (!isAvailable()) return
         val port = bridgePort ?: return

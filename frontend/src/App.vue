@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import { api, getHealth } from './api/client'
 import { applyAppTheme, normalizeAppTheme } from './api/appTheme'
@@ -26,7 +26,21 @@ const title = computed(() => (route.meta.title as string | undefined) ?? '墨读
 const immersive = computed(() => route.meta.immersive === true)
 const floatWindow = computed(() => route.meta.floatWindow === true)
 
+const appToast = ref('')
+let appToastTimer: number | undefined
+
+function onGlobalToast(event: Event) {
+  const message = (event as CustomEvent<{ message?: string }>).detail?.message?.trim()
+  if (!message) return
+  appToast.value = message
+  window.clearTimeout(appToastTimer)
+  appToastTimer = window.setTimeout(() => {
+    appToast.value = ''
+  }, 3200)
+}
+
 onMounted(async () => {
+  window.addEventListener('legado-toast', onGlobalToast)
   try {
     const health = await getHealth()
     version.value = health.version
@@ -41,6 +55,11 @@ onMounted(async () => {
   } catch {
     // 设置不可用时沿用本地缓存的主题
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('legado-toast', onGlobalToast)
+  window.clearTimeout(appToastTimer)
 })
 </script>
 
@@ -97,6 +116,7 @@ onMounted(async () => {
       </main>
     </div>
   </div>
+  <p v-if="appToast" class="global-toast">{{ appToast }}</p>
 </template>
 
 <style scoped>
@@ -105,5 +125,22 @@ onMounted(async () => {
   background: none;
   font: inherit;
   cursor: pointer;
+}
+
+.global-toast {
+  position: fixed;
+  left: 50%;
+  top: 24px;
+  z-index: 9999;
+  max-width: min(560px, calc(100vw - 48px));
+  padding: 10px 18px;
+  transform: translateX(-50%);
+  border-radius: 10px;
+  background: rgb(18 19 22 / 92%);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 28%);
+  color: #f3eee3;
+  font: 13px/1.6 var(--font-ui, system-ui);
+  pointer-events: none;
+  white-space: pre-line;
 }
 </style>

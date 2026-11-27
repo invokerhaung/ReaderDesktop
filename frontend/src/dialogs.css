@@ -32,8 +32,6 @@
   position: fixed;
   inset: 0;
   z-index: 120;
-  background: rgb(5 7 9 / 52%);
-  backdrop-filter: blur(3px);
   animation: fade-in 150ms ease both;
 }
 
